@@ -9,6 +9,25 @@ from decimal import Decimal, ROUND_HALF_UP, localcontext
 OPS = {ast.Add: operator.add, ast.Sub: operator.sub,
        ast.Mult: operator.mul, ast.Div: operator.truediv}
 CALC = re.compile(r"<!-- calc ([^=]+?) = (-?\d+(?:\.\d+)?) ([^<>]+?) -->")
+GROUPING = re.compile(r"(?<=\d)[ \u00a0\u202f](?=\d{3}(?!\d))")
+DECREASE = re.compile(r"(?:снижение|сокращение|уменьшение|снизил(?:ся|ась|ось|ись)|упал(?:а|о|и)?)"
+                      r"(?: [а-яё-]+){0,3} на\s*$", re.I)
+
+
+def plain(text):
+    visible = re.sub(r"<!--.*?-->", "", text).replace("**", "").replace("−", "-")
+    return GROUPING.sub("", visible)
+
+
+def displayed_values(visible, unit):
+    pattern = rf"(?<![\d.,+-])([+-]?\d+(?:[.,]\d+)?)\s*{re.escape(unit)}(?!\w)"
+    for match in re.finditer(pattern, visible):
+        raw = match[1]
+        value = Decimal(raw.replace(",", "."))
+        if raw[0].isdigit() and DECREASE.search(visible[:match.start()]):
+            # «Снижение на 20%» может обозначать модуль либо подписанное изменение.
+            yield -value
+        yield value
 
 
 def calculate(formula):
@@ -29,7 +48,7 @@ def calculate(formula):
 
 def verify(line):
     """Проверяем результат с точностью автора и его присутствие в видимом тексте."""
-    visible = re.sub(r"<!--.*?-->", "", line).replace("**", "").replace("−", "-")
+    visible = plain(line)
     matches = list(CALC.finditer(line))
     if len(re.findall(r"<!--\s*calc\b", line)) != len(matches):
         raise ValueError("Ожидается <!-- calc формула = число единица -->")
@@ -41,8 +60,7 @@ def verify(line):
                 expected = Decimal(number)
                 raw = calculate(formula)
                 actual = raw.quantize(expected, rounding=ROUND_HALF_UP)
-                pattern = rf"(?<![\d.,+-])([+-]?\d+(?:[.,]\d+)?)\s*{re.escape(unit)}(?!\w)"
-                displayed = (Decimal(v.replace(",", ".")) for v in re.findall(pattern, visible))
+                displayed = displayed_values(visible, unit)
                 matches_text = any(n == expected and raw.quantize(n, rounding=ROUND_HALF_UP) == n
                                    for n in displayed)
         except (ArithmeticError, SyntaxError, ValueError) as error:
@@ -50,4 +68,4 @@ def verify(line):
         if actual != expected:
             raise ValueError(f"{formula} даёт {actual}, в отчёте {expected}")
         if not matches_text:
-            raise ValueError(f"В тексте нет результата {number} {unit}")
+            raise ValueError(f"В тексте нет результата {number} {unit}. Сверьте знак, единицу и округление")

@@ -49,7 +49,7 @@ REPORT = """# Выводы
 """
 
 
-class Workflow(unittest.TestCase):
+class WorkflowCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -58,6 +58,12 @@ class Workflow(unittest.TestCase):
         self.write("brief.md", BRIEF)
         self.write("sources.md", SOURCES)
         self.write("report.md", REPORT)
+        self.add_originals()
+
+    def add_originals(self):
+        self.write("a.csv", "Партия,Количество\nА,20\nБ,60\nВсего,80\n")
+        self.write("b.txt", "В двух партиях всего 80 единиц.")
+        self.write("c.txt", "Охват не указали.")
 
     def cli(self, command, *args, error=None):
         call = subprocess.run([sys.executable, str(SCRIPT), command, str(self.folder), *args],
@@ -78,9 +84,12 @@ class Workflow(unittest.TestCase):
         self.cli("review", "Q1", "Q2", "Q3")
         self.cli("check", "--finish")
 
+
+class Workflow(WorkflowCase):
     def test_from_templates(self):
         self.folder /= "new"
         self.cli("start")
+        self.add_originals()
         for name in ("brief.md", "report.md", "sources.md"):
             self.assertEqual(self.read(name), (ROOT / "templates" / name).read_text(encoding="utf-8"))
         self.cli("check", error="критерий")

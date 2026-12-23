@@ -9,7 +9,10 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from assessment import SOLO_NOTICE, assess, audit_status, check_units, depth, packet, revisions
 from calculations import verify
+from evidence import HEADER, REF, TAG, clean, originals, related, require_coverage, sources
+from workflow import Jobs, is_note, load, locked, protect_edits, read, require, save
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,28 +20,6 @@ FILES = ("brief.md", "sources.md", "report.md")
 ROLES = {"источники": "evidence_researcher", "анализ": "research_analyst",
          "критика": "critical_reviewer", "ведущий": "ведущий"}
 CLOSED = {"готово", "предел"}
-REF = re.compile(r"\[(S\d+)\]\(sources\.md#(s\d+)\)")
-TAG = re.compile(r"<!--\s*(Q\d+)\s*-->")
-HEADER = re.compile(r"^## (S\d+)\s*$", re.MULTILINE)
-
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
-
-
-def read(path):
-    return path.read_text(encoding="utf-8")
-
-
-def load(path):
-    return json.loads(read(path)) if path.exists() else {}
-
-
-def save(path, data):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
 
 
 def documents(folder):
@@ -63,10 +44,6 @@ def changes(before, docs):
         old = before.get(name, "")
         yield from difflib.unified_diff(old.splitlines(), docs[name].splitlines(),
                                         f"до/{name}", f"после/{name}", lineterm="")
-
-
-def clean(text):
-    return re.sub(r"<!--.*?-->", "", text, flags=re.S)
 
 
 @dataclass
@@ -110,41 +87,17 @@ def questions(text):
     return tasks
 
 
-@dataclass
-class Source:
-    group: str
-    status: str
-    body: str
-
-
-def sources(text):
-    result = {}
-    parts = HEADER.split(clean(text))
-    for key, block in zip(parts[1::2], parts[2::2]):
-        require(key not in result, f"Повтор источника {key}")
-        body = block.strip()
-        info, _, description = body.partition("\n")
-        fields = [v.strip() for v in info.split("|")]
-        require(len(fields) == 4 and all(v and v != "-" for v in fields),
-                f"{key} укажите группу, версию, доступ и место")
-        group, _, status, _ = fields
-        require(re.fullmatch(r"D\d+", group), f"{key} нужна группа D с номером")
-        require(status in ("проверен", "частично", "недоступен"), f"{key} неверный статус доступа")
-        require(description.strip(), f"{key} добавьте ссылку или путь и описание")
-        result[key] = Source(group, status, body)
-    return result
-
-
-def claims(report, tasks, registry, command):
+def claims(report, tasks, registry, command, user_lines):
     """Метки относятся только к своей строке. Текст и источники сохраняются для повторной сверки."""
     found = {key: [] for key in tasks}
-    summary = False
+    section = ""
     answered = False
     # Комментарии шаблона могут занимать несколько строк. Технические метки однострочные.
     report = re.sub(r"<!--(?!\s*(?:Q\d+|calc\b)).*?-->", "", report, flags=re.S)
-    for n, line in enumerate(report.splitlines(), 1):
+    lines = report.splitlines()
+    for n, line in enumerate(lines, 1):
         if line.startswith("## "):
-            summary = line.strip() == "## Краткий ответ"
+            section = line.strip()
         tags = TAG.findall(line)
         links = REF.findall(line)
         if command == "plan":
@@ -153,16 +106,17 @@ def claims(report, tasks, registry, command):
                 if key in found:
                     found[key].append((line, [sid for sid, _ in links if sid in registry]))
             continue
-        if not tags and command == "review":
-            continue
         prefix = f"report.md, строка {n}"
         visible = clean(line).strip()
         require(len(links) == line.count("sources.md#") == len(re.findall(r"\[S\d+\]", line)),
                 f"{prefix} проверьте формат ссылки на источник")
         if not tags:
-            require(not (links or re.search(r"<!--\s*calc\b", line) or
-                         (summary and visible and not line.startswith("#"))),
+            require(not (links or re.search(r"<!--\s*calc\b", line)),
                     f"{prefix} добавьте метку вопроса")
+            if (line in user_lines and section != "## Краткий ответ"
+                    and (is_note(line) or not re.search(r"\d", visible))):
+                continue
+            require_coverage(line, lines[n] if n < len(lines) else "", section, prefix)
             continue
         require(len(tags) == 1 and tags[0] in tasks, f"{prefix} укажите один известный Q")
         key = tags[0]
@@ -178,7 +132,7 @@ def claims(report, tasks, registry, command):
         except ValueError as error:
             raise ValueError(f"{prefix} {error}") from error
         found[key].append((line, ids))
-        answered |= summary
+        answered |= section == "## Краткий ответ"
     if command == "check":
         require(answered, "В кратком ответе нет проверяемого вывода")
     return found
@@ -191,12 +145,15 @@ def evidence(brief, tasks, registry, found):
     records = {}
     for key, task in tasks.items():
         ids = {sid for _, refs in found[key] for sid in refs}
-        groups = {registry[sid].group for sid in ids}
+        ids.update(sid for sid in re.findall(r"\bS\d+\b", task.basis) if sid in registry)
+        family = related(registry, ids)
         records[key] = {
             "границы": scope,
             "критерий": task.criterion, "после": task.after, "статус": task.status,
             "основание": task.basis, "строки": [line for line, _ in found[key]],
-            "источники": {sid: s.body for sid, s in registry.items() if s.group in groups},
+            "источники": {sid: s.body for sid, s in family.items()},
+            "файлы": {sid: s.files for sid, s in family.items()},
+            "пробелы": {sid: registry[sid].problems for sid in sorted(ids) if registry[sid].problems},
         }
     return records
 
@@ -211,13 +168,13 @@ def outdated(tasks, records, reviewed):
         changed.update(extra)
 
 
-def next_steps(tasks, changed, capacity):
+def next_steps(tasks, changed, capacity, active):
     remaining = capacity
     for key, q in tasks.items():
-        if key not in changed or changed.intersection(q.after):
+        if not available(key, tasks, changed, active):
             continue
         if q.role != "ведущий":
-            if remaining == 0:
+            if remaining <= 0:
                 continue
             remaining -= 1
         if q.status in CLOSED:
@@ -254,11 +211,62 @@ def protect(before, docs, tasks, registry, only):
                 "Изменения за границами разрешённых строк отчёта")
 
 
+def available(key, tasks, changed, active):
+    return (key in changed and key not in active
+            and not (changed | active.keys()).intersection(tasks[key].after))
+
+
+def plan(tasks, changed, reviewed, records, audits, versions, jobs, level, reason, snapshot):
+    print(f"Глубина {level} · {reason}")
+    jobs.show()
+    for key, record in records.items():
+        for sid, problems in record["пробелы"].items():
+            print(f"{key} · {sid} · {'; '.join(problems)}")
+        previous = reviewed.get(key)
+        if previous and previous.get("файлы") != record["файлы"]:
+            print(f"{key} изменился набор файлов или отпечаток оригинала")
+    for step in next_steps(tasks, changed, jobs.slots, jobs.active):
+        print(step)
+    ready = [k for k in tasks if k not in changed and k not in jobs.active]
+    pending = [k for k in ready if k not in reviewed]
+    if pending:
+        print("Итоговая сверка ·", ", ".join(pending))
+    needed = {k: audit_status(k, level, audits, versions) for k in ready}
+    for key, message in needed.items():
+        if message:
+            print(f"{key} · {message} · packet → audit")
+    if jobs.active or changed or any(needed.values()):
+        return
+    if not snapshot.exists():
+        print("Перед новыми правками выполните start.")
+    elif level == "quick" and pending:
+        print("После сверки с оригиналом и просмотра diff доступно check --quick --finish.")
+    elif not pending:
+        print("Вопросы сверены. Выполните diff и check.")
+
+
+def review(selected, tasks, records, found, reviewed, changed):
+    require(selected and selected <= tasks.keys(), "Для review укажите ID проверенных вопросов")
+    for key in changed.intersection(reviewed):
+        reviewed[key] = None
+    valid = {key for key, record in reviewed.items() if record}
+    for key in sorted(selected):
+        require(tasks[key].status in CLOSED and found[key], f"{key} не завершён или нет вывода")
+        require(set(tasks[key].after) <= valid | selected, f"{key} сначала проверьте основания")
+        originals(records[key])
+        check_units(key, found[key])
+        reviewed[key] = records[key]
+
+
 def run(args):
-    folder = args.folder
-    command = args.command
+    folder, command = args.folder, args.command
     if command == "start":
         start(folder)
+        return
+    config = tomllib.loads(read(ROOT / ".codex/config.toml"))
+    jobs = Jobs(folder, config["agents"]["max_concurrent_threads_per_session"])
+    if command in ("release", "renew"):
+        jobs.update(command, args.ids[0], args.ticket, args.ttl)
         return
     docs = documents(folder)
     require(len(docs) == len(FILES), "Нужны brief.md, sources.md, report.md. Начните со start.")
@@ -271,72 +279,137 @@ def run(args):
         return
 
     tasks = questions(docs["brief.md"])
-    registry = sources(docs["sources.md"])
-    found = claims(docs["report.md"], tasks, registry, command)
+    registry = sources(docs["sources.md"], folder)
+    mode = "plan" if command == "claim" else command
+    accepted = folder / ".accepted.json"
+    guards = {}
+    if mode != "plan":
+        protect(before, docs, tasks, registry, args.only)
+        guards = protect_edits(load(accepted), before, docs, args.allow_edits or [])
+    user_lines = {s for s, count in guards.get("report.md", {}).items() if count}
+    found = claims(docs["report.md"], tasks, registry, mode, user_lines)
     records = evidence(docs["brief.md"], tasks, registry, found)
     log = folder / ".review.json"
     reviewed = load(log)
     changed = outdated(tasks, records, reviewed)
 
-    if command == "plan":
-        config = tomllib.loads(read(ROOT / ".codex/config.toml"))
-        capacity = config["agents"]["max_concurrent_threads_per_session"]
-        for step in next_steps(tasks, changed, capacity):
-            print(step)
-        pending = [k for k in tasks if k not in changed and k not in reviewed]
-        if pending:
-            print("Итоговая сверка ·", ", ".join(pending))
-        if not changed and not pending:
-            if snapshot.exists():
-                print("Вопросы сверены. Выполните diff и check.")
-            else:
-                print("Вопросы сверены. Перед новыми правками выполните start.")
+    if command == "claim":
+        key = args.ids[0]
+        require(key not in jobs.active, f"{key} уже в работе")
+        require(available(key, tasks, changed, jobs.active),
+                f"{key} не готов к выдаче, проверьте plan и зависимости")
+        jobs.claim(key, args.worker, args.ttl, tasks[key].role != "ведущий")
         return
 
-    protect(before, docs, tasks, registry, args.only)
+    level, reason = depth(docs["brief.md"], tasks, registry, found)
+    audit_log = folder / ".audit.json"
+    audits = load(audit_log)
+    versions = revisions(records)
+    if command == "plan":
+        plan(tasks, changed, reviewed, records, audits, versions, jobs, level, reason, snapshot)
+        return
+
     if command == "review":
         selected = set(args.ids)
-        require(selected and selected <= tasks.keys(), "Для review укажите ID проверенных вопросов")
-        # Запоминаем зависимые вопросы как непроверенные даже после принятия новой версии основания.
-        for key in changed.intersection(reviewed):
-            reviewed[key] = None
-        valid = {key for key, record in reviewed.items() if record}
-        for key in selected:
-            require(tasks[key].status in CLOSED and found[key], f"{key} не завершён или нет вывода")
-            require(set(tasks[key].after) <= valid | selected, f"{key} сначала проверьте основания")
-            reviewed[key] = records[key]
+        review(selected, tasks, records, found, reviewed, changed)
         save(log, reviewed)
         print("Записана сверка ведущего ·", ", ".join(sorted(selected)))
         return
 
-    print("Группы процитированных материалов. Независимость подтверждений оцените по смыслу.")
+    if command == "packet":
+        keys = args.ids or list(tasks)
+        require(set(keys) <= tasks.keys(), "Неизвестный вопрос")
+        for key in keys:
+            originals(records[key])
+            require(found[key] and tasks[key].status in CLOSED, f"{key} не готов к рецензии")
+        print(json.dumps(packet(keys, records, found, versions), ensure_ascii=False, indent=2))
+        return
+    if command == "audit":
+        verdicts = assess(folder, load(args.file), records, found, versions,
+                          args.solo, clean(docs["report.md"]))
+        if args.solo:
+            for key in verdicts:
+                previous = audits.get(key)
+                require(not previous or previous["solo"] or previous["ok"],
+                        f"{key} возражение рецензента требует независимой перепроверки")
+        audits.update(verdicts)
+        save(audit_log, audits)
+        objections = [k for k, item in verdicts.items() if not item["ok"]]
+        require(not objections, "Возражения сохранены · " + ", ".join(objections))
+        print("Самопроверка" if args.solo else "Рецензия", "·", ", ".join(verdicts))
+        return
+
+    require(not jobs.active, "Остались задания в работе · " + ", ".join(jobs.active))
+    if args.quick:
+        require(level == "quick", f"Сокращённая сдача недоступна · {reason}")
+        require(not changed, "Вопрос изменился после сверки, выполните review")
+        review(set(tasks), tasks, records, found, reviewed, changed)
+        changed = outdated(tasks, records, reviewed)
+    print(f"Глубина {level}. Группы D и общие входные данные сверьте по смыслу.")
     for key, entries in found.items():
         require(tasks[key].status in CLOSED and entries, f"{key} не завершён или нет вывода")
         require(key in reviewed and key not in changed, f"{key} нужна сверка ведущего")
+        originals(records[key])
+        check_units(key, entries)
+        message = audit_status(key, level, audits, versions)
+        require(not message, f"{key} {message}")
+        if key in audits:
+            require(not audits[key]["solo"] or SOLO_NOTICE in clean(docs["report.md"]),
+                    f"{key} восстановите оговорку «{SOLO_NOTICE}»")
+            print(f"{key} ·", "самопроверка" if audits[key]["solo"] else "рецензия",
+                  audits[key]["reviewer"])
         for i, (_, ids) in enumerate(entries, start=1):
             groups = sorted({registry[sid].group for sid in ids})
             print(f"{key}.{i} · ссылки {len(ids)} · группы {len(groups)} ·", ", ".join(groups) or "—")
     if args.finish:
         require(snapshot.exists(), "Нет снимка начала работы")
+        require(sources(docs["sources.md"], folder) == registry,
+                "Оригиналы изменились во время проверки")
         require(documents(folder) == docs, "Файлы изменились во время проверки")
+        if args.quick:
+            save(log, reviewed)
+        save(accepted, {"docs": docs, "protected": guards})
         snapshot.replace(folder / ".previous.json")
     print("Структура, отметки сверки и расчёты проверены.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["start", "plan", "review", "diff", "check"])
+    parser.add_argument("command", choices=["start", "plan", "review", "diff", "check",
+                                            "claim", "renew", "release", "packet", "audit"])
     parser.add_argument("folder", type=Path)
-    parser.add_argument("ids", nargs="*", help="проверенные ведущим вопросы для review")
+    parser.add_argument("ids", nargs="*", help="ID вопросов")
     parser.add_argument("--only", nargs="+", help="при check разрешить правки отчёта только по этим Q")
     parser.add_argument("--finish", action="store_true", help="при check завершить текущую правку")
+    parser.add_argument("--quick", action="store_true", help="совместить сверку и сдачу простого ответа")
+    parser.add_argument("--worker", help="исполнитель задания")
+    parser.add_argument("--ticket", help="номер выданного задания")
+    parser.add_argument("--ttl", type=int, help="срок задания в секундах, по умолчанию 900")
+    parser.add_argument("--file", type=Path, help="заполненное заключение из packet")
+    parser.add_argument("--solo", action="store_true", help="явно зафиксировать отсутствие рецензента")
+    parser.add_argument("--allow-edits", nargs="+", choices=FILES,
+                        help="разрешённое пользователем изменение защищённого текста")
     args = parser.parse_args()
-    if args.command != "check" and (args.only or args.finish):
-        parser.error("--only и --finish доступны для check")
-    if args.command != "review" and args.ids:
-        parser.error("ID указываются для review")
+    cmd = args.command
+    if cmd != "check" and (args.only or args.finish) or args.quick and not args.finish:
+        parser.error("--only и --finish доступны для check, --quick требует --finish")
+    if cmd in ("claim", "renew", "release"):
+        if len(args.ids) != 1:
+            parser.error("Укажите один ID вопроса")
+    elif cmd not in ("review", "packet") and args.ids:
+        parser.error("Неожиданные ID вопросов")
+    if args.ttl is not None and (cmd not in ("claim", "renew") or not 1 <= args.ttl <= 86400):
+        parser.error("--ttl доступен для claim и renew, от 1 до 86400 секунд")
+    args.ttl = args.ttl or 900
+    if (args.file or args.solo) and cmd != "audit" or cmd == "audit" and not args.file:
+        parser.error("Для audit укажите --file с заключением. --solo доступно только для audit")
+    if args.ticket and cmd not in ("renew", "release") or args.worker and cmd != "claim":
+        parser.error("--worker доступен для claim, --ticket для renew и release")
     try:
-        run(args)
+        if cmd == "start":
+            args.folder.mkdir(parents=True, exist_ok=True)
+        with locked(args.folder):
+            run(args)
     except (ValueError, OSError) as error:
         print(f"Проверка остановлена. {error}", file=sys.stderr)
         return 1
